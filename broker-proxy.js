@@ -1,27 +1,3 @@
-// Free Cloudflare Worker for Share Signals. Routes: /chart (prices), /news (headlines), /holdings (your broker, optional).
-// Prices and news use Yahoo Finance's UNOFFICIAL public feed: for personal use, may change or stop, no guarantee.
-// Deploy: dash.cloudflare.com > Workers & Pages > Create > paste this > Deploy. Paste the *.workers.dev address in the app's Settings.
-// /holdings (optional): add secrets KITE_API_KEY and KITE_ACCESS_TOKEN (Zerodha tokens expire daily). Other brokers: change URL/fields.
-const Y = 'https://query1.finance.yahoo.com', UA = {headers: {'User-Agent': 'Mozilla/5.0'}};
-export default {
-  async fetch(req, env) {
-    const u = new URL(req.url), cors = {'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json'};
-    const out = o => new Response(JSON.stringify(o), {headers: cors});
-    try {
-      if (u.pathname === '/chart') {
-        const j = await (await fetch(`${Y}/v8/finance/chart/${encodeURIComponent(u.searchParams.get('symbol'))}?range=${/^(6mo|1y|2y)$/.test(u.searchParams.get('range'))?u.searchParams.get('range'):'6mo'}&interval=1d`, UA)).json();
-        const c = j.chart?.result?.[0];
-        return out({closes: (c?.indicators?.quote?.[0]?.close || []).filter(x => x != null), name: c?.meta?.shortName});
-      }
-      if (u.pathname === '/news') {
-        const j = await (await fetch(`${Y}/v1/finance/search?q=${encodeURIComponent(u.searchParams.get('q'))}&newsCount=6&quotesCount=0`, UA)).json();
-        return out((j.news || []).map(n => ({title: n.title, link: n.link, publisher: n.publisher})));
-      }
-      if (u.pathname === '/holdings') {
-        const j = await (await fetch('https://api.kite.trade/portfolio/holdings', {headers: {'X-Kite-Version': '3', Authorization: `token ${env.KITE_API_KEY}:${env.KITE_ACCESS_TOKEN}`}})).json();
-        return out((j.data || []).map(h => ({symbol: h.tradingsymbol, exchange: h.exchange, qty: h.quantity, avg: h.average_price})));
-      }
-    } catch (e) {}
-    return out([]);
-  }
-};
+// Cloudflare Worker. Public daily history/news; private read-only holdings.
+const Y='https://query1.finance.yahoo.com';
+export default {async fetch(req,env){const u=new URL(req.url),origin=req.headers.get('Origin')||'';const cors={'Access-Control-Allow-Origin':env.APP_ORIGIN||'*','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Allow-Methods':'GET, OPTIONS','Content-Type':'application/json','Cache-Control':'no-store'};const out=(x,status=200)=>new Response(JSON.stringify(x),{status,headers:cors});if(req.method==='OPTIONS')return new Response(null,{status:204,headers:cors});if(req.method!=='GET')return out({error:'Method not allowed'},405);try{if(u.pathname==='/holdings'){if(!env.HOLDINGS_TOKEN||req.headers.get('Authorization')!=='Bearer '+env.HOLDINGS_TOKEN)return out({error:'Unauthorized'},401);if(!env.KITE_API_KEY||!env.KITE_ACCESS_TOKEN)return out({error:'Broker not configured'},503);const r=await fetch('https://api.kite.trade/portfolio/holdings',{headers:{'X-Kite-Version':'3',Authorization:`token ${env.KITE_API_KEY}:${env.KITE_ACCESS_TOKEN}`}});if(!r.ok)return out({error:'Broker request failed'},502);const j=await r.json();if(!Array.isArray(j.data))return out({error:'Invalid broker response'},502);return out(j.data.map(h=>({symbol:h.tradingsymbol,exchange:h.exchange,qty:h.quantity,avg:h.average_price})));}if(u.pathname==='/chart'){const s=u.searchParams.get('symbol')||'';if(!/^[A-Za-z0-9.^=_-]{1,32}$/.test(s))return out({error:'Invalid ticker'},400);const range=/^(6mo|1y|2y)$/.test(u.searchParams.get('range'))?u.searchParams.get('range'):'6mo';const r=await fetch(`${Y}/v8/finance/chart/${encodeURIComponent(s)}?range=${range}&interval=1d`);if(!r.ok)return out({error:'Data provider unavailable'},502);const c=(await r.json()).chart?.result?.[0];if(!c)return out({error:'No chart'},404);return out({closes:(c.indicators?.quote?.[0]?.close||[]).filter(v=>Number.isFinite(v)&&v>0),name:c.meta?.shortName,currency:c.meta?.currency,asOf:c.timestamp?.at(-1)});}if(u.pathname==='/news'){const q=u.searchParams.get('q')||'';if(q.length>100||!q)return out({error:'Invalid query'},400);const r=await fetch(`${Y}/v1/finance/search?q=${encodeURIComponent(q)}&newsCount=6&quotesCount=0`);if(!r.ok)return out({error:'News provider unavailable'},502);return out(((await r.json()).news||[]).map(n=>({title:n.title,link:n.link,publisher:n.publisher})));}return out({error:'Not found'},404);}catch(e){return out({error:'Upstream request failed'},502)}}};
